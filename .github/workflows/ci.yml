@@ -25,6 +25,7 @@ concurrency:
 jobs:
   build:
     name: Test
+    needs: [dependencies]
     strategy:
       matrix:
         os: [ubuntu-24.04]
@@ -61,9 +62,15 @@ jobs:
           key: ${{ runner.os }}-sbt-dependencies-${{ hashFiles('**/*.sbt', 'project/build.properties') }}
           restore-keys: ${{ runner.os }}-sbt-dependencies-
 
-      - name: sbt update
-        if: steps.sbt-dependency-cache.outputs.cache-hit != 'true'
-        run: sbt +update +mimaPreviousClassfiles
+      - name: Download the dependencies job's downloads
+        id: download-sbt-dependencies-delta
+        uses: actions/download-artifact@v6
+        with:
+          name: sbt-dependencies-delta
+          path: ${{ runner.temp }}
+
+      - name: Unpack the dependencies job's downloads
+        run: tar -xf "${{ runner.temp }}/sbt-dependencies-delta.tar" -C "$HOME"
 
       - name: Check that workflows are up to date
         run: sbt githubWorkflowCheck
@@ -87,16 +94,6 @@ jobs:
         if: matrix.java == 'temurin@17' && matrix.os == 'ubuntu-24.04'
         run: sbt 'project ${{ matrix.project }}' '++ ${{ matrix.scala }}' doc
 
-      - name: Save sbt dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sbt-dependency-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            ~/.cache/coursier
-            ~/.ivy2/cache
-            ~/.sbt
-          key: ${{ runner.os }}-sbt-dependencies-${{ hashFiles('**/*.sbt', 'project/build.properties') }}
-
       - name: Make target directories
         if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
         run: mkdir -p otel4s-tagless/.jvm/target otel4s-tagless-metrics/.jvm/target scalacache/.jvm/target otel4s-tagless-mtl/.jvm/target core/native/target raise-aspect-laws/.jvm/target raise-aspect/.js/target tagless-core/.js/target raise-aspect-laws/.native/target tagless-core/.native/target core/js/target tagless-core/.jvm/target core/jvm/target otel4s-tagless/.js/target otel4s-tagless-metrics/.js/target raise-aspect/.native/target otel4s-tagless-mtl/.native/target natchez-tagless-mtl/.jvm/target raise-aspect-laws/.js/target otel4s-tagless/.native/target raise-aspect/.jvm/target otel4s-tagless-mtl/.js/target natchez-tagless-mtl/.js/target otel4s-tagless-metrics/.native/target natchez-tagless-mtl/.native/target project/target
@@ -114,7 +111,7 @@ jobs:
 
   publish:
     name: Publish Artifacts
-    needs: [build]
+    needs: [build, dependencies]
     if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     strategy:
       matrix:
@@ -149,9 +146,15 @@ jobs:
           key: ${{ runner.os }}-sbt-dependencies-${{ hashFiles('**/*.sbt', 'project/build.properties') }}
           restore-keys: ${{ runner.os }}-sbt-dependencies-
 
-      - name: sbt update
-        if: steps.sbt-dependency-cache.outputs.cache-hit != 'true'
-        run: sbt +update +mimaPreviousClassfiles
+      - name: Download the dependencies job's downloads
+        id: download-sbt-dependencies-delta
+        uses: actions/download-artifact@v6
+        with:
+          name: sbt-dependencies-delta
+          path: ${{ runner.temp }}
+
+      - name: Unpack the dependencies job's downloads
+        run: tar -xf "${{ runner.temp }}/sbt-dependencies-delta.tar" -C "$HOME"
 
       - name: Download target directories (2.13, natchez-tagless-rootNative)
         uses: actions/download-artifact@v6
@@ -272,6 +275,7 @@ jobs:
 
   dependency-submission:
     name: Submit Dependencies
+    needs: [dependencies]
     if: github.event.repository.fork == false && github.event_name != 'pull_request'
     strategy:
       matrix:
@@ -306,12 +310,87 @@ jobs:
           key: ${{ runner.os }}-sbt-dependencies-${{ hashFiles('**/*.sbt', 'project/build.properties') }}
           restore-keys: ${{ runner.os }}-sbt-dependencies-
 
-      - name: sbt update
-        if: steps.sbt-dependency-cache.outputs.cache-hit != 'true'
-        run: sbt +update +mimaPreviousClassfiles
+      - name: Download the dependencies job's downloads
+        id: download-sbt-dependencies-delta
+        uses: actions/download-artifact@v6
+        with:
+          name: sbt-dependencies-delta
+          path: ${{ runner.temp }}
+
+      - name: Unpack the dependencies job's downloads
+        run: tar -xf "${{ runner.temp }}/sbt-dependencies-delta.tar" -C "$HOME"
 
       - name: Submit Dependencies
         uses: scalacenter/sbt-dependency-submission@v2
         with:
           modules-ignore: natchez-tagless-rootnative_2.13 natchez-tagless-rootnative_2.12 natchez-tagless-rootnative_3 natchez-tagless-rootjvm_2.13 natchez-tagless-rootjvm_2.12 natchez-tagless-rootjvm_3 natchez-tagless-rootjs_2.13 natchez-tagless-rootjs_2.12 natchez-tagless-rootjs_3 buildinfofortests_native0.5_2.13 buildinfofortests_native0.5_2.12 buildinfofortests_native0.5_3 buildinfofortests_sjs1_2.13 buildinfofortests_sjs1_2.12 buildinfofortests_sjs1_3 buildinfofortests_2.13 buildinfofortests_2.12 buildinfofortests_3
           configs-ignore: test scala-tool scala-doc-tool test-internal
+
+  dependencies:
+    name: Resolve Dependencies
+    strategy:
+      matrix:
+        os: [ubuntu-24.04]
+        java: [temurin@17]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout current branch (full)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Setup Java (temurin@17)
+        id: setup-java-temurin-17
+        if: matrix.java == 'temurin@17'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Restore sbt dependencies
+        id: sbt-dependency-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: ${{ runner.os }}-sbt-dependencies-${{ hashFiles('**/*.sbt', 'project/build.properties') }}
+          restore-keys: ${{ runner.os }}-sbt-dependencies-
+
+      - name: Mark the start of this job's downloads
+        run: |
+          cd "$HOME"
+          mkdir -p .cache/coursier .ivy2/cache .sbt
+          touch "${{ runner.temp }}/sbt-dependencies-delta-marker"
+
+      - name: Resolve dependencies
+        if: steps.sbt-dependency-cache.outputs.cache-hit != 'true'
+        run: sbt +resolveDependencies
+
+      - name: Save sbt dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sbt-dependency-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.ivy2/cache
+            ~/.sbt
+          key: ${{ runner.os }}-sbt-dependencies-${{ hashFiles('**/*.sbt', 'project/build.properties') }}
+
+      - name: Package this job's downloads
+        run: |
+          cd "$HOME"
+          find .cache/coursier .ivy2/cache .sbt -cnewer "${{ runner.temp }}/sbt-dependencies-delta-marker" \( -type f -o -type l \) -print0 > "${{ runner.temp }}/sbt-dependencies-delta-files"
+          tar -cf "${{ runner.temp }}/sbt-dependencies-delta.tar" --null --files-from="${{ runner.temp }}/sbt-dependencies-delta-files"
+          echo "Packaged $(tr -cd '\0' < "${{ runner.temp }}/sbt-dependencies-delta-files" | wc -c) files downloaded by this job"
+
+      - name: Upload this job's downloads
+        uses: actions/upload-artifact@v5
+        with:
+          name: sbt-dependencies-delta
+          path: ${{ runner.temp }}/sbt-dependencies-delta.tar
+          retention-days: 1
