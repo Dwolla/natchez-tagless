@@ -27,19 +27,31 @@ ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("17"))
 // Run CI for pull requests into main and for pushes to main and release tags. A push to a pull request's
 // branch is covered by its pull_request run, so each change builds once.
 ThisBuild / githubWorkflowTargetBranches := Seq("main")
-// setup-java's sbt cache restores only an exact match on the build files' hash. This cache falls back to the
-// newest one with the same prefix (normally main's), so after a change to the build files `sbt update` fetches
-// only what changed.
+// One job, `dependencies`, is the only one that downloads dependencies. Every other job that runs sbt waits
+// for it and reuses what it fetched, so a change to the build files downloads each artifact once per run
+// rather than once in each of the ten or so jobs at the same moment.
 //
-// Only pushes to main save it: a pull request's cache is visible to that pull request alone, and each is about
-// as large as main's, so saving them would fill the repository's cache quota and evict main's.
-val sbtDependencyCachePaths: String = List("~/.cache/coursier", "~/.ivy2/cache", "~/.sbt").mkString("\n")
+// setup-java's sbt cache restores only an exact match on the build files' hash. This cache falls back to the
+// newest one with the same prefix (normally main's), so after a change to the build files the `dependencies`
+// job fetches only what changed. It hands those files to the other jobs as a short-lived workflow artifact
+// (the "delta"), which they unpack over the same cache restore.
+//
+// Only pushes to main save the cache, and only from the `dependencies` job: a pull request's cache is visible
+// to that pull request alone, and each is about as large as main's, so saving them would fill the
+// repository's cache quota and evict main's. The delta artifact carries a pull request's build changes to its
+// own jobs instead.
+val sbtDependencyCacheDirectories: List[String] = List(".cache/coursier", ".ivy2/cache", ".sbt") // under ~
+val sbtDependencyCachePaths: String = sbtDependencyCacheDirectories.map(dir => s"~/$dir").mkString("\n")
 val sbtDependencyCacheKeyPrefix: String = "${{ runner.os }}-sbt-dependencies-"
 def sbtDependencyCacheKey(dependencyPatterns: Seq[String]): String = {
   val dependencyFiles = dependencyPatterns.map(pattern => s"'$pattern'").mkString(", ")
   s"$sbtDependencyCacheKeyPrefix$${{ hashFiles($dependencyFiles) }}"
 }
-ThisBuild / githubWorkflowGeneratedCacheSteps := Seq(
+val sbtDependencyCacheMissed: String = "steps.sbt-dependency-cache.outputs.cache-hit != 'true'"
+val sbtDependencyDeltaArtifact: String = "sbt-dependencies-delta"
+val sbtDependencyDeltaArchive: String = "${{ runner.temp }}/sbt-dependencies-delta.tar"
+val sbtDependencyDeltaDownloadStepId: String = "download-sbt-dependencies-delta"
+lazy val restoreSbtDependencies: Def.Initialize[WorkflowStep] = Def.setting {
   WorkflowStep.Use(
     UseRef.Public("actions", "cache/restore", "v6"),
     name = Some("Restore sbt dependencies"),
@@ -49,30 +61,116 @@ ThisBuild / githubWorkflowGeneratedCacheSteps := Seq(
       "key" -> sbtDependencyCacheKey(githubWorkflowDependencyPatterns.value),
       "restore-keys" -> sbtDependencyCacheKeyPrefix,
     ),
+  )
+}
+lazy val sbtJobToolSetup: Def.Initialize[List[WorkflowStep]] = Def.setting {
+  List(WorkflowStep.CheckoutFull, WorkflowStep.SetupSbt) ++
+    WorkflowStep.SetupJava(githubWorkflowJavaVersions.value.toList, enableCaching = false)
+}
+// The delta is unpacked before any sbt command runs, because the sbt launcher itself reads ~/.sbt/boot.
+ThisBuild / githubWorkflowGeneratedCacheSteps := Seq(
+  restoreSbtDependencies.value,
+  WorkflowStep.Use(
+    UseRef.Public("actions", "download-artifact", "v6"),
+    name = Some("Download the dependencies job's downloads"),
+    id = Some(sbtDependencyDeltaDownloadStepId),
+    params = Map("name" -> sbtDependencyDeltaArtifact, "path" -> "${{ runner.temp }}"),
   ),
-  // MiMa resolves the previous release's artifacts itself, outside `update`, so they're fetched here too and
-  // land in the cache with everything else.
-  WorkflowStep.Sbt(
-    List("+update", "+mimaPreviousClassfiles"),
-    name = Some("sbt update"),
-    cond = Some("steps.sbt-dependency-cache.outputs.cache-hit != 'true'"),
-    preamble = false,
+  WorkflowStep.Run(
+    List(s"""tar -xf "$sbtDependencyDeltaArchive" -C "$$HOME""""),
+    name = Some("Unpack the dependencies job's downloads"),
   ),
 )
-ThisBuild / githubWorkflowBuildPostamble += WorkflowStep.Use(
-  UseRef.Public("actions", "cache/save", "v6"),
-  name = Some("Save sbt dependencies"),
-  cond = Some(
-    "github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sbt-dependency-cache.outputs.cache-hit != 'true'"
-  ),
-  params = Map(
-    "path" -> sbtDependencyCachePaths,
-    "key" -> sbtDependencyCacheKey(githubWorkflowDependencyPatterns.value),
-  ),
-)
-ThisBuild / githubWorkflowJobSetup := List(WorkflowStep.CheckoutFull, WorkflowStep.SetupSbt) ++
-  WorkflowStep.SetupJava(githubWorkflowJavaVersions.value.toList, enableCaching = false) ++
-  githubWorkflowGeneratedCacheSteps.value
+ThisBuild / githubWorkflowJobSetup := sbtJobToolSetup.value ++ githubWorkflowGeneratedCacheSteps.value
+ThisBuild / githubWorkflowAddedJobs += {
+  // ctime, not mtime, picks out what this job wrote: downloaders may set a file's mtime to the server's.
+  val marker = "${{ runner.temp }}/sbt-dependencies-delta-marker"
+  val deltaFiles = "${{ runner.temp }}/sbt-dependencies-delta-files"
+  val cacheDirectories = sbtDependencyCacheDirectories.mkString(" ")
+  WorkflowJob(
+    "dependencies",
+    "Resolve Dependencies",
+    sbtJobToolSetup.value ++ List(
+      restoreSbtDependencies.value,
+      WorkflowStep.Run(
+        List(s"""cd "$$HOME"""", s"mkdir -p $cacheDirectories", s"""touch "$marker""""),
+        name = Some("Mark the start of this job's downloads"),
+      ),
+      WorkflowStep.Sbt(
+        List("+resolveDependencies"),
+        name = Some("Resolve dependencies"),
+        cond = Some(sbtDependencyCacheMissed),
+        preamble = false,
+      ),
+      WorkflowStep.Use(
+        UseRef.Public("actions", "cache/save", "v6"),
+        name = Some("Save sbt dependencies"),
+        cond = Some(s"github.event_name == 'push' && github.ref == 'refs/heads/main' && $sbtDependencyCacheMissed"),
+        params = Map(
+          "path" -> sbtDependencyCachePaths,
+          "key" -> sbtDependencyCacheKey(githubWorkflowDependencyPatterns.value),
+        ),
+      ),
+      // Empty when the restore was an exact hit and nothing was downloaded.
+      WorkflowStep.Run(
+        List(
+          s"""cd "$$HOME"""",
+          s"""find $cacheDirectories -cnewer "$marker" \\( -type f -o -type l \\) -print0 > "$deltaFiles"""",
+          s"""tar -cf "$sbtDependencyDeltaArchive" --null --files-from="$deltaFiles"""",
+          s"""echo "Packaged $$(tr -cd '\\0' < "$deltaFiles" | wc -c) files downloaded by this job"""",
+        ),
+        name = Some("Package this job's downloads"),
+      ),
+      WorkflowStep.Use(
+        UseRef.Public("actions", "upload-artifact", "v5"),
+        name = Some("Upload this job's downloads"),
+        params = Map(
+          "name" -> sbtDependencyDeltaArtifact,
+          "path" -> sbtDependencyDeltaArchive,
+          "retention-days" -> "1",
+        ),
+      ),
+    ),
+    sbtStepPreamble = Nil,
+    oses = githubWorkflowOSes.value.toList.take(1),
+    scalas = Nil,
+    javas = List(githubWorkflowJavaVersions.value.head),
+  )
+}
+// sbt-github-actions has a setting for the publish job's `needs` but none for the build job's or the
+// dependency-submission job's, so every job that downloads the delta is made to wait for the job that
+// uploads it here.
+ThisBuild / githubWorkflowGeneratedCI ~= { jobs =>
+  jobs.map { job =>
+    if (job.steps.exists(_.id.contains(sbtDependencyDeltaDownloadStepId))) job.withNeeds(job.needs :+ "dependencies")
+    else job
+  }
+}
+
+// `sbt +resolveDependencies`: download everything CI's jobs would otherwise download themselves, for every
+// project, on each Scala version in turn. `update` covers every configuration's libraries; the rest are
+// resolved lazily, outside `update`, the first time something needs them:
+//  - MiMa resolves the previous release's artifacts itself.
+//  - The compiler bridge is fetched (and, for Scala 2.12, compiled from sources) the first time the compiler
+//    runs. Fetching it through the compiler's own bridge provider gets exactly what compiling would, and
+//    leaves the compiled bridge in ~/.sbt for the other jobs.
+//  - Scala.js resolves its linker the first time it links.
+lazy val resolveDependencies = taskKey[Unit]("Downloads every artifact CI's jobs need, for the current Scala version")
+lazy val everyProject: ScopeFilter = ScopeFilter(inAnyProject)
+ThisBuild / resolveDependencies := {
+  val log = streams.value.log
+  update.all(everyProject).value
+  mimaPreviousClassfiles.all(everyProject).value
+  compilers.all(everyProject).value.map(_.scalac).foreach {
+    case scalac: sbt.internal.inc.AnalyzingCompiler =>
+      scalac.provider.fetchCompiledBridge(scalac.scalaInstance, log)
+    case scalac =>
+      sys.error(s"Can't fetch the compiler bridge of ${scalac.getClass.getName}, which isn't zinc's AnalyzingCompiler")
+  }
+  (Global / scalaJSLinkerImpl / fullClasspath).value
+  ()
+}
+
 ThisBuild / libraryDependencySchemes += "io.circe" %% "circe-core" % "always"
 ThisBuild / tlCiReleaseBranches := Seq("main")
 // Maven Central rate-limits publishing by egress IP, and Sonatype support can only investigate an
