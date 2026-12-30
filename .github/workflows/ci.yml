@@ -118,6 +118,7 @@ jobs:
         os: [ubuntu-24.04]
         java: [temurin@17]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - name: Checkout current branch (full)
         uses: actions/checkout@v6
