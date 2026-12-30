@@ -179,6 +179,9 @@ ThisBuild / githubWorkflowPublishPreamble += WorkflowStep.Run(
   List("echo \"Runner egress IP: $(curl --silent --show-error --max-time 10 https://checkip.amazonaws.com || echo unknown)\""),
   name = Some("Log runner egress IP"),
 )
+// A publish that stalls otherwise runs until GitHub's 6-hour job limit. A publish takes about 15
+// minutes, so a stall fails well within the hour and the job can be re-run.
+ThisBuild / githubWorkflowPublishTimeoutMinutes := Some(45)
 ThisBuild / mergifyStewardConfig ~= { _.map {
   _.withAuthor("dwolla-oss-scala-steward[bot]")
     .withMergeMinors(true)
